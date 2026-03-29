@@ -8,3 +8,4 @@ wandb/
 output_save/
 logs/
 single_motion_pt/
+data/
