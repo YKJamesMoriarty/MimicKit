@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # 配置路径
-INPUT_FOLDER="/home/yk/Desktop/GMR/robot_retargeted_data/box_data/Punching"
-OUTPUT_FOLDER="/home/yk/Desktop/MimicKit/data/motions/hand"
+# robot_retargeted_data/box_data/leg_no_bag
+INPUT_FOLDER="/home/yk/Desktop/GMR/robot_retargeted_data/box_data/leg_no_bag"
+OUTPUT_FOLDER="/home/yk/Desktop/MimicKit/data/motions/leg_no_bag"
 SCRIPT_PATH="/home/yk/Desktop/MimicKit/tools/gmr_to_mimickit/gmr_to_mimickit.py"
 
 # 激活mimickit环境
