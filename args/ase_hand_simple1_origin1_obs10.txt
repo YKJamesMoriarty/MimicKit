@@ -1,0 +1,13 @@
+--mode train
+# 自己电脑只能跑num envs 64
+--num_envs 2048
+
+--env_config data/envs/ase_hand_env_simple1_origin1_obs10.yaml
+
+--logger wandb
+--agent_config data/agents/ase_hand_agent_simple1_origin1_obs10.yaml
+
+--log_file output/hand_boxing/log.txt
+--out_model_file output/hand_boxing/model_1.pt
+
+--visualize false
