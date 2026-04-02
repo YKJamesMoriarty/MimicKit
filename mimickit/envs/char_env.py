@@ -161,6 +161,15 @@ class CharEnv(sim_env.SimEnv):
         return low, high
 
     def _build_action_bounds_pos(self, dof_low, dof_high):
+        kin_dof_size = self._kin_char_model.get_dof_size()
+        sim_dof_size = int(dof_high.shape[-1])
+        if (sim_dof_size != kin_dof_size):
+            raise ValueError(
+                "Action bound dof-size mismatch: "
+                f"sim_dof_size={sim_dof_size}, kin_dof_size={kin_dof_size}. "
+                "This usually indicates an invalid dof-order mapping in the simulator engine."
+            )
+
         low = np.zeros(dof_high.shape, dtype=np.float32)
         high = np.zeros(dof_high.shape, dtype=np.float32)
 
@@ -175,6 +184,14 @@ class CharEnv(sim_env.SimEnv):
                     # so the bounds are computed a bit differently from revolute joints
                     j_low = curr_joint.get_joint_dof(dof_low)
                     j_high = curr_joint.get_joint_dof(dof_high)
+                    if (j_low.shape[-1] != j_dof_dim or j_high.shape[-1] != j_dof_dim):
+                        raise ValueError(
+                            "Invalid joint dof slice while building action bounds: "
+                            f"joint_id={j}, joint_name={curr_joint.name}, joint_dof_dim={j_dof_dim}, "
+                            f"joint_dof_idx={curr_joint.dof_idx}, "
+                            f"slice_low_dim={j_low.shape[-1]}, slice_high_dim={j_high.shape[-1]}, "
+                            f"sim_dof_size={sim_dof_size}, kin_dof_size={kin_dof_size}"
+                        )
                     j_low = np.max(np.abs(j_low))
                     j_high = np.max(np.abs(j_high))
                     curr_scale = max([j_low, j_high])
@@ -185,6 +202,14 @@ class CharEnv(sim_env.SimEnv):
                 else:
                     j_low = curr_joint.get_joint_dof(dof_low)
                     j_high = curr_joint.get_joint_dof(dof_high)
+                    if (j_low.shape[-1] != j_dof_dim or j_high.shape[-1] != j_dof_dim):
+                        raise ValueError(
+                            "Invalid joint dof slice while building action bounds: "
+                            f"joint_id={j}, joint_name={curr_joint.name}, joint_dof_dim={j_dof_dim}, "
+                            f"joint_dof_idx={curr_joint.dof_idx}, "
+                            f"slice_low_dim={j_low.shape[-1]}, slice_high_dim={j_high.shape[-1]}, "
+                            f"sim_dof_size={sim_dof_size}, kin_dof_size={kin_dof_size}"
+                        )
 
                     if (self._zero_center_action):
                         curr_mid = np.zeros_like(j_high)
@@ -230,11 +255,32 @@ class CharEnv(sim_env.SimEnv):
     def _validate_envs(self):
         # checks to make sure the kinematic model is consistent with the simulation model
         char_id = self._get_char_id()
-        sim_body_names = self._engine.get_obj_body_names(char_id)
         kin_body_names = self._kin_char_model.get_body_names()
+        sim_body_names = self._engine.get_obj_body_names(char_id)
 
-        for sim_name, kin_name in zip(sim_body_names, kin_body_names):
-            assert(sim_name == kin_name)
+        if (sim_body_names != kin_body_names):
+            can_reorder = hasattr(self._engine, "set_obj_body_order_by_common_names")
+            if (can_reorder):
+                self._engine.set_obj_body_order_by_common_names(char_id, kin_body_names)
+                sim_body_names = self._engine.get_obj_body_names(char_id)
+                if (sim_body_names == kin_body_names):
+                    Logger.print("Adjusted simulator body order to match kinematic model by body names.")
+                    return
+
+            mismatch_idx = None
+            for i, (sim_name, kin_name) in enumerate(zip(sim_body_names, kin_body_names)):
+                if (sim_name != kin_name):
+                    mismatch_idx = i
+                    break
+
+            raise AssertionError(
+                "Simulator and kinematic body-name ordering mismatch. "
+                f"first_mismatch_idx={mismatch_idx}, "
+                f"sim_name={(sim_body_names[mismatch_idx] if mismatch_idx is not None else None)}, "
+                f"kin_name={(kin_body_names[mismatch_idx] if mismatch_idx is not None else None)}, "
+                f"sim_body_names={sim_body_names}, kin_body_names={kin_body_names}"
+            )
+
         return
     
     def _get_char_id(self):

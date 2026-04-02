@@ -4,6 +4,7 @@ import carb
 
 import numpy as np
 import os
+import re
 import torch
 import time
 
@@ -525,8 +526,7 @@ class IsaacLabEngine(engine.Engine):
     
     def find_obj_body_id(self, obj_id, body_name):
         obj = self._objs[obj_id]
-        meta_data = obj.root_physx_view.shared_metatype
-        body_names = meta_data.link_names
+        body_names = self._get_sim_link_names(obj)
         sim_body_id = body_names.index(body_name)
         body_id = self._body_order_common2sim[obj_id][sim_body_id]
         return  body_id
@@ -551,12 +551,57 @@ class IsaacLabEngine(engine.Engine):
     
     def get_obj_body_names(self, obj_id):
         obj = self._objs[obj_id]
-        meta_data = obj.root_physx_view.shared_metatype
-        body_names = meta_data.link_names
+        body_names = self._get_sim_link_names(obj)
         body_order_sim2common = self._body_order_sim2common[obj_id]
 
         body_names = [body_names[i] for i in body_order_sim2common.tolist()]
         return body_names
+
+    def get_obj_sim_body_names(self, obj_id):
+        obj = self._objs[obj_id]
+        return self._get_sim_link_names(obj)
+
+    def set_obj_body_order_by_common_names(self, obj_id, common_body_names):
+        obj = self._objs[obj_id]
+        sim_body_names = self._get_sim_link_names(obj)
+        sim_num_links = int(obj.root_physx_view.max_links)
+
+        if (len(sim_body_names) != sim_num_links):
+            raise ValueError(
+                "Cannot override body order: "
+                f"sim_body_name_count={len(sim_body_names)} does not match sim_num_links={sim_num_links}."
+            )
+
+        sim_name_to_idx = dict()
+        for i, name in enumerate(sim_body_names):
+            if (name in sim_name_to_idx):
+                raise ValueError(
+                    "Cannot override body order: duplicate simulator body name detected: "
+                    f"'{name}'."
+                )
+            sim_name_to_idx[name] = i
+
+        missing_names = [name for name in common_body_names if (name not in sim_name_to_idx)]
+        if (len(missing_names) > 0):
+            raise ValueError(
+                "Cannot override body order: common body names not found in simulator names. "
+                f"Missing={missing_names}, SimNames={sim_body_names}"
+            )
+
+        body_order_sim2common = [int(sim_name_to_idx[name]) for name in common_body_names]
+        if (not self._is_valid_permutation(body_order_sim2common, sim_num_links)):
+            raise ValueError(
+                "Cannot override body order: computed mapping is not a valid permutation. "
+                f"mapping={body_order_sim2common}, sim_num_links={sim_num_links}"
+            )
+
+        body_order_common2sim = [0] * sim_num_links
+        for common_id, sim_id in enumerate(body_order_sim2common):
+            body_order_common2sim[sim_id] = common_id
+
+        self._body_order_sim2common[obj_id] = torch.tensor(body_order_sim2common, device=self._device, dtype=torch.long)
+        self._body_order_common2sim[obj_id] = torch.tensor(body_order_common2sim, device=self._device, dtype=torch.long)
+        return
     
     def calc_obj_mass(self, env_id, obj_id):
         obj = self._objs[obj_id]
@@ -1025,6 +1070,35 @@ class IsaacLabEngine(engine.Engine):
                 obj = self._objs[obj_id]
                 body_order_sim2common, body_order_common2sim, dof_order_sim2common, dof_order_common2sim = self._build_body_order(obj)
 
+                sim_num_links = int(obj.root_physx_view.max_links)
+                sim_num_dofs = int(obj.root_physx_view.max_dofs)
+
+                if (not self._is_valid_permutation(body_order_sim2common, sim_num_links)):
+                    Logger.print(
+                        "Warning: order tensor body mapping invalid for obj {:d}; "
+                        "forcing identity mapping.".format(obj_id)
+                    )
+                    body_order_sim2common = list(range(sim_num_links))
+                    body_order_common2sim = list(range(sim_num_links))
+
+                if (not self._is_valid_permutation(dof_order_sim2common, sim_num_dofs)):
+                    Logger.print(
+                        "Warning: order tensor dof mapping invalid for obj {:d}; "
+                        "forcing identity mapping.".format(obj_id)
+                    )
+                    dof_order_sim2common = list(range(sim_num_dofs))
+                    dof_order_common2sim = list(range(sim_num_dofs))
+
+                Logger.print(
+                    "IsaacLab order mapping obj {:d}: links {:d}->{:d}, dofs {:d}->{:d}".format(
+                        obj_id,
+                        sim_num_links,
+                        len(body_order_sim2common),
+                        sim_num_dofs,
+                        len(dof_order_sim2common),
+                    )
+                )
+
                 body_order_sim2common = torch.tensor(body_order_sim2common, device=self._device, dtype=torch.long)
                 body_order_common2sim = torch.tensor(body_order_common2sim, device=self._device, dtype=torch.long)
                 dof_order_sim2common = torch.tensor(dof_order_sim2common, device=self._device, dtype=torch.long)
@@ -1071,39 +1145,363 @@ class IsaacLabEngine(engine.Engine):
         return
     
     def _build_body_order(self, obj):
-        meta_data = obj.root_physx_view.shared_metatype
-        link_names = meta_data.link_names
-        link_parent_indices = meta_data.link_parent_indices
-        joint_dof_counts = meta_data.joint_dof_counts
-        joint_dof_offsets = meta_data.joint_dof_offsets
+        root_view = obj.root_physx_view
+        meta_data = root_view.shared_metatype
+        link_names = list(meta_data.link_names)
+        link_parent_indices = self._extract_link_parent_indices(root_view, meta_data, link_names)
 
         num_links = len(link_names)
-        link_children = [[] for i in range(num_links)]
-        for link_name in link_names:
-            if (link_name in link_parent_indices):
-                parent_id = link_parent_indices[link_name]
-                link_id = link_names.index(link_name)
+        link_children = [[] for _ in range(num_links)]
+        for link_id, parent_id in enumerate(link_parent_indices):
+            # root links have parent id < 0
+            if (parent_id is not None) and (0 <= parent_id < num_links) and (parent_id != link_id):
                 link_children[parent_id].append(link_id)
-        
+
+        root_ids = [i for i, parent_id in enumerate(link_parent_indices) if parent_id is None or parent_id < 0]
+        if (len(root_ids) == 0):
+            root_ids = [0]
+
         body_order_sim2common = []
         def _dfs_children_links(link_id):
             body_order_sim2common.append(link_id)
             child_ids = link_children[link_id]
             for child_id in child_ids:
                 _dfs_children_links(child_id)
-        _dfs_children_links(0)
+
+        for root_id in root_ids:
+            if (root_id not in body_order_sim2common):
+                _dfs_children_links(root_id)
+
+        if (not self._is_valid_permutation(body_order_sim2common, num_links)):
+            if (not hasattr(self, "_warned_invalid_body_order")):
+                self._warned_invalid_body_order = False
+            if (not self._warned_invalid_body_order):
+                Logger.print(
+                    "Warning: invalid body order mapping "
+                    f"(mapped={len(body_order_sim2common)}, expected={num_links}); "
+                    "falling back to simulator link identity order."
+                )
+                self._warned_invalid_body_order = True
+            body_order_sim2common = list(range(num_links))
+
+        dof_order_sim2common = self._build_dof_order_from_view(root_view, body_order_sim2common)
+
+        body_order_common2sim = [0] * len(body_order_sim2common)
+        for common_id, sim_id in enumerate(body_order_sim2common):
+            body_order_common2sim[sim_id] = common_id
+
+        dof_order_common2sim = [0] * len(dof_order_sim2common)
+        for common_id, sim_id in enumerate(dof_order_sim2common):
+            dof_order_common2sim[sim_id] = common_id
+
+        return body_order_sim2common, body_order_common2sim, dof_order_sim2common, dof_order_common2sim
+
+    def _extract_link_parent_indices(self, root_view, meta_data, link_names):
+        # Newer tensor APIs expose link_parent_indices (name -> parent index map).
+        if (hasattr(meta_data, "link_parent_indices")):
+            parent_idx_data = meta_data.link_parent_indices
+
+            # dict-like mapping {link_name: parent_index}
+            if (hasattr(parent_idx_data, "keys")):
+                return [int(parent_idx_data.get(name, -1)) for name in link_names]
+
+            # some backends may expose an array aligned with link order
+            try:
+                return [int(parent_idx_data[i]) for i in range(len(link_names))]
+            except Exception:
+                pass
+
+            # fallback for name-indexable containers
+            try:
+                return [int(parent_idx_data[name]) for name in link_names]
+            except Exception:
+                pass
+
+        # Older tensor APIs can expose link_parents (parent names).
+        if (hasattr(meta_data, "link_parents")):
+            parent_names = list(meta_data.link_parents)
+
+            if (hasattr(meta_data, "link_indices")):
+                link_indices = meta_data.link_indices
+                if (hasattr(link_indices, "keys")):
+                    name_to_idx = {name: int(idx) for name, idx in link_indices.items()}
+                else:
+                    name_to_idx = {name: int(link_indices[name]) for name in link_names}
+            else:
+                name_to_idx = {name: i for i, name in enumerate(link_names)}
+
+            parent_indices = []
+            for parent_name in parent_names:
+                if (parent_name is None) or (parent_name == ""):
+                    parent_indices.append(-1)
+                else:
+                    parent_indices.append(int(name_to_idx.get(parent_name, -1)))
+
+            # keep shape aligned with link_names for safety
+            if (len(parent_indices) < len(link_names)):
+                parent_indices += [-1] * (len(link_names) - len(parent_indices))
+            elif (len(parent_indices) > len(link_names)):
+                parent_indices = parent_indices[:len(link_names)]
+
+            return parent_indices
+
+        # Robust fallback for Isaac Sim 4.5 style APIs:
+        # infer parent links directly from the link USD paths.
+        if (hasattr(root_view, "link_paths")):
+            link_paths = self._get_first_view_paths(root_view.link_paths)
+            if (len(link_paths) == len(link_names) and len(link_paths) > 0):
+                path_to_idx = {p: i for i, p in enumerate(link_paths)}
+                parent_indices = []
+                for curr_path in link_paths:
+                    parent_idx = -1
+                    parent_path = self._usd_parent_path(curr_path)
+                    while (parent_path is not None):
+                        if (parent_path in path_to_idx):
+                            parent_idx = path_to_idx[parent_path]
+                            break
+                        parent_path = self._usd_parent_path(parent_path)
+                    parent_indices.append(parent_idx)
+                return parent_indices
+
+        # Last resort: if metadata does not expose parent links for this Isaac Sim build,
+        # preserve simulator ordering and avoid hard failure.
+        if (not hasattr(self, "_warned_missing_parent_meta")):
+            self._warned_missing_parent_meta = False
+        if (not self._warned_missing_parent_meta):
+            Logger.print("Warning: missing articulation link-parent metadata; falling back to simulator link order.")
+            self._warned_missing_parent_meta = True
+        return [-1] * len(link_names)
+
+    def _build_dof_order_from_view(self, root_view, body_order_sim2common):
+        dof_count_expected = self._get_expected_dof_count(root_view)
+
+        # Preferred path for broad compatibility: build dof-link association from dof_paths/link_paths.
+        if (hasattr(root_view, "dof_paths") and hasattr(root_view, "link_paths")):
+            dof_paths = self._get_first_view_paths(root_view.dof_paths)
+            link_paths = self._get_first_view_paths(root_view.link_paths)
+
+            if (len(dof_paths) > 0 and len(link_paths) > 0):
+                link_path_to_idx = {p: i for i, p in enumerate(link_paths)}
+                dof_link_ids = []
+                for dof_path in dof_paths:
+                    # dof path points to a joint prim; parent link is one of its ancestors.
+                    parent_path = self._usd_parent_path(dof_path)
+                    link_id = None
+                    while (parent_path is not None):
+                        if (parent_path in link_path_to_idx):
+                            link_id = link_path_to_idx[parent_path]
+                            break
+                        parent_path = self._usd_parent_path(parent_path)
+                    dof_link_ids.append(link_id)
+
+                dof_order_sim2common = []
+                for link_id in body_order_sim2common[1:]:
+                    for dof_idx, curr_link_id in enumerate(dof_link_ids):
+                        if (curr_link_id == link_id):
+                            dof_order_sim2common.append(dof_idx)
+
+                # Accept path-based order only when it is a full permutation.
+                if (self._is_valid_permutation(dof_order_sim2common, dof_count_expected)):
+                    return dof_order_sim2common
+
+                # Partial mapping is common across API variants; fall through to robust fallbacks.
+                if (not hasattr(self, "_warned_partial_dof_path_mapping")):
+                    self._warned_partial_dof_path_mapping = False
+                if (not self._warned_partial_dof_path_mapping):
+                    unresolved = sum([int(link_id is None) for link_id in dof_link_ids])
+                    Logger.print(
+                        "Warning: incomplete dof path mapping "
+                        f"(mapped={len(dof_order_sim2common)}, expected={dof_count_expected}, "
+                        f"unresolved_dof_links={unresolved}); falling back to metadata/identity dof order."
+                    )
+                    self._warned_partial_dof_path_mapping = True
+
+        # Fallback: derive from metadata joint dof offsets/counts (newer APIs).
+        meta_data = root_view.shared_metatype
+        dof_counts = None
+        dof_offsets = None
+
+        if (hasattr(meta_data, "joint_dof_counts")):
+            dof_counts = [int(x) for x in list(meta_data.joint_dof_counts)]
+        elif (hasattr(meta_data, "joint_dof_count")):
+            dof_counts = [int(x) for x in list(meta_data.joint_dof_count)]
+
+        if (hasattr(meta_data, "joint_dof_offsets")):
+            dof_offsets = [int(x) for x in list(meta_data.joint_dof_offsets)]
+        elif (hasattr(meta_data, "joint_dof_offset")):
+            dof_offsets = [int(x) for x in list(meta_data.joint_dof_offset)]
+
+        if (dof_offsets is None and dof_counts is not None):
+            dof_offsets = []
+            curr = 0
+            for n in dof_counts:
+                dof_offsets.append(curr)
+                curr += int(n)
+        elif (dof_counts is None and dof_offsets is not None):
+            dof_count = int(getattr(meta_data, "dof_count"))
+            dof_counts = []
+            for i, start in enumerate(dof_offsets):
+                end = dof_offsets[i + 1] if (i + 1 < len(dof_offsets)) else dof_count
+                dof_counts.append(int(end - start))
+
+        if (dof_counts is None or dof_offsets is None):
+            # Last resort: keep simulator dof ordering when joint metadata is unavailable.
+            dof_count = None
+            if (hasattr(meta_data, "dof_count")):
+                dof_count = int(meta_data.dof_count)
+            elif (hasattr(root_view, "max_dofs")):
+                dof_count = int(root_view.max_dofs)
+
+            if (dof_count is not None and dof_count >= 0):
+                if (not hasattr(self, "_warned_missing_joint_dof_meta")):
+                    self._warned_missing_joint_dof_meta = False
+                if (not self._warned_missing_joint_dof_meta):
+                    Logger.print("Warning: missing articulation joint-dof metadata; falling back to simulator dof order.")
+                    self._warned_missing_joint_dof_meta = True
+                return list(range(dof_count))
+
+            attrs = [a for a in dir(meta_data) if ("joint" in a and "dof" in a)]
+            raise AttributeError(
+                "Unsupported articulation metatype: unable to infer dof ordering. "
+                f"Available joint/dof attrs: {attrs}"
+            )
 
         dof_order_sim2common = []
         for link_id in body_order_sim2common[1:]:
-            dof_offset = joint_dof_offsets[link_id - 1]
-            dof_count = joint_dof_counts[link_id - 1]
-            dof_indices = list(range(dof_offset, dof_offset + dof_count))
-            dof_order_sim2common += dof_indices
+            joint_id = link_id - 1  # root has no joint
+            if (0 <= joint_id < len(dof_offsets)):
+                dof_offset = int(dof_offsets[joint_id])
+                dof_count = int(dof_counts[joint_id])
+                dof_order_sim2common += list(range(dof_offset, dof_offset + dof_count))
 
-        body_order_common2sim = [body_order_sim2common.index(i) for i in range(len(body_order_sim2common))]
-        dof_order_common2sim = [dof_order_sim2common.index(i) for i in range(len(dof_order_sim2common))]
+        if (self._is_valid_permutation(dof_order_sim2common, dof_count_expected)):
+            return dof_order_sim2common
 
-        return body_order_sim2common, body_order_common2sim, dof_order_sim2common, dof_order_common2sim
+        # Metadata-derived order is not usable; return identity as final safe default.
+        if (not hasattr(self, "_warned_invalid_metadata_dof_order")):
+            self._warned_invalid_metadata_dof_order = False
+        if (not self._warned_invalid_metadata_dof_order):
+            Logger.print(
+                "Warning: invalid metadata-derived dof order "
+                f"(mapped={len(dof_order_sim2common)}, expected={dof_count_expected}); "
+                "falling back to simulator dof identity order."
+            )
+            self._warned_invalid_metadata_dof_order = True
+
+        if (dof_count_expected is None):
+            return dof_order_sim2common
+        return list(range(dof_count_expected))
+
+    def _get_expected_dof_count(self, root_view):
+        meta_data = root_view.shared_metatype
+        if (hasattr(meta_data, "dof_count")):
+            try:
+                return int(meta_data.dof_count)
+            except Exception:
+                pass
+
+        if (hasattr(root_view, "max_dofs")):
+            try:
+                return int(root_view.max_dofs)
+            except Exception:
+                pass
+
+        if (hasattr(root_view, "dof_paths")):
+            try:
+                dof_paths = self._get_first_view_paths(root_view.dof_paths)
+                return len(dof_paths)
+            except Exception:
+                pass
+
+        return None
+
+    def _is_valid_permutation(self, order, n):
+        if (n is None):
+            if (len(order) == 0):
+                return False
+            return len(set(order)) == len(order)
+
+        if (len(order) != n):
+            return False
+        return set(order) == set(range(n))
+
+    def _get_first_view_paths(self, paths_data):
+        # PhysX views usually store per-instance paths [num_envs][num_paths], but
+        # some backends can expose a flat [num_paths] structure.
+        try:
+            raw = list(paths_data)
+        except Exception:
+            return []
+
+        if (len(raw) == 0):
+            return []
+
+        # Flat structure: already a sequence of path strings.
+        if (isinstance(raw[0], str)):
+            return [str(p) for p in raw]
+
+        # Nested structure: use first env template.
+        first = raw[0]
+        try:
+            first_raw = list(first)
+        except Exception:
+            return [str(first)]
+
+        if (len(first_raw) == 0):
+            return []
+
+        if (isinstance(first_raw[0], str)):
+            return [str(p) for p in first_raw]
+
+        # Additional nesting fallback.
+        try:
+            second = list(first_raw[0])
+            return [str(p) for p in second]
+        except Exception:
+            return [str(p) for p in first_raw]
+
+    def _get_sim_link_names(self, obj):
+        root_view = obj.root_physx_view
+        link_names = None
+
+        if (hasattr(root_view, "link_paths")):
+            link_paths = self._get_first_view_paths(root_view.link_paths)
+            if (len(link_paths) > 0):
+                link_names = [self._normalize_sim_body_name(path) for path in link_paths]
+
+        if (link_names is None or len(link_names) == 0):
+            meta_data = root_view.shared_metatype
+            link_names = [self._normalize_sim_body_name(name) for name in list(meta_data.link_names)]
+
+        return link_names
+
+    def _normalize_sim_body_name(self, name_or_path):
+        name = str(name_or_path)
+        # If this is a USD path, keep only the leaf prim name.
+        if ("/" in name):
+            name = os.path.basename(name)
+
+        # Strip namespace-like prefixes (e.g., "collisions.proto_head_id0" -> "proto_head_id0").
+        if ("." in name):
+            name = name.split(".")[-1]
+
+        # Common Isaac proto naming forms: proto_<body>_id<num>
+        m = re.match(r"^proto_(.+)_id\d+$", name)
+        if (m is not None):
+            name = m.group(1)
+
+        return name
+
+    def _usd_parent_path(self, prim_path):
+        if (prim_path is None):
+            return None
+        prim_path = str(prim_path)
+        if (prim_path == "" or prim_path == "/"):
+            return None
+        idx = prim_path.rfind("/")
+        if (idx <= 0):
+            return None
+        return prim_path[:idx]
 
     def _build_sim_tensors(self):
         num_envs = self.get_num_envs()
