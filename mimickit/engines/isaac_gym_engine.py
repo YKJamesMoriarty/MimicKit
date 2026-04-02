@@ -9,7 +9,6 @@ import torch
 import time
 
 import engines.engine as engine
-import engines.isaac_gym_recorder as isaac_gym_recorder
 from util.logger import Logger
 import util.torch_util as torch_util
 
@@ -950,6 +949,16 @@ class IsaacGymEngine(engine.Engine):
         return
 
     def _build_video_recorder(self):
+        try:
+            import engines.isaac_gym_recorder as isaac_gym_recorder
+        except ModuleNotFoundError as e:
+            if (e.name == "moviepy"):
+                raise ModuleNotFoundError(
+                    "Video recording requires moviepy. Install it with `pip install moviepy` "
+                    "or run without `--video true`."
+                ) from e
+            raise
+
         self._video_recorder = isaac_gym_recorder.IsaacGymVideoRecorder(self)
         Logger.print("Video recording enabled")
         return

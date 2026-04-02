@@ -1,0 +1,11 @@
+motions:
+  - file: "data/motions/g1_stance/stance_orthodox_idle_normal_1.pkl"
+    weight: 1.0
+  - file: "data/motions/g1_stance/stance_orthodox_idle_normal_2.pkl"
+    weight: 1.0
+  - file: "data/motions/g1_stance/stance_orthodox_idle_normal_3.pkl"
+    weight: 1.0
+  - file: "data/motions/g1_stance/stance_orthodox_idle_normal_4.pkl"
+    weight: 1.0
+  - file: "data/motions/g1_stance/stance_orthodox_idle_normal_5.pkl"
+    weight: 1.0

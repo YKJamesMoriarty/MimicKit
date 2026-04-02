@@ -20,6 +20,13 @@ class Normalizer(torch.nn.Module):
 
         x = x.flatten(start_dim=0, end_dim=len(x.shape) - len(shape) - 1)
 
+        x_mask = x.reshape(x.shape[0], -1)
+        valid = torch.all(torch.isfinite(x_mask), dim=-1)
+        if (not torch.any(valid)):
+            return
+
+        x = x[valid]
+
         self._new_count += x.shape[0]
         self._new_sum += torch.sum(x, axis=0)
         self._new_sum_sq += torch.sum(torch.square(x), axis=0)
@@ -34,6 +41,9 @@ class Normalizer(torch.nn.Module):
         mp_util.reduce_inplace_sum(self._new_sum_sq)
         
         new_count = self._new_count
+        if (new_count == 0):
+            return
+
         new_mean = self._new_sum / new_count
         new_mean_sq = self._new_sum_sq / new_count
         
@@ -76,7 +86,9 @@ class Normalizer(torch.nn.Module):
         return
 
     def normalize(self, x):
-        norm_x = (x - self._mean) / self._std
+        safe_std = torch.clamp_min(self._std, np.sqrt(self._min_var))
+        norm_x = (x - self._mean) / safe_std
+        norm_x = torch.nan_to_num(norm_x)
         norm_x = torch.clamp(norm_x, -self._clip, self._clip)
         return norm_x.type(self.dtype)
 

@@ -67,6 +67,7 @@ class AMPAgent(ppo_agent.PPOAgent):
         super()._record_data_post_step(next_obs, r, done, next_info)
 
         disc_obs = next_info["disc_obs"]
+        disc_obs = torch.nan_to_num(disc_obs)
         self._exp_buffer.record("disc_obs", disc_obs)
         
         if (self._need_normalizer_update()):
@@ -93,6 +94,7 @@ class AMPAgent(ppo_agent.PPOAgent):
         n = disc_obs.shape[0]
 
         disc_obs_demo = self._env.fetch_disc_obs_demo(n)
+        disc_obs_demo = torch.nan_to_num(disc_obs_demo)
         self._exp_buffer.set_data_flat("disc_obs_demo", disc_obs_demo)
         self._disc_obs_norm.record(disc_obs_demo)
         return
@@ -119,7 +121,9 @@ class AMPAgent(ppo_agent.PPOAgent):
         disc_obs = self._exp_buffer.get_data_flat("disc_obs")
 
         norm_disc_obs = self._disc_obs_norm.normalize(disc_obs)
+        norm_disc_obs = torch.nan_to_num(norm_disc_obs)
         disc_r = self._calc_disc_rewards(norm_disc_obs)
+        disc_r = torch.nan_to_num(disc_r)
 
         r = self._task_reward_weight * task_r + self._disc_reward_weight * disc_r
         self._exp_buffer.set_data_flat("reward", r)
@@ -164,12 +168,14 @@ class AMPAgent(ppo_agent.PPOAgent):
         disc_demo_obs = batch["disc_obs_demo"]
 
         norm_disc_obs_demo = self._disc_obs_norm.normalize(disc_demo_obs)
+        norm_disc_obs_demo = torch.nan_to_num(norm_disc_obs_demo)
         norm_disc_obs_demo.requires_grad_(True)
         
         replay_data = self._disc_buffer.sample(disc_obs.shape[0])
         replay_obs = replay_data["disc_obs"]
         disc_obs = torch.cat([disc_obs, replay_obs], dim=0)
         norm_disc_obs = self._disc_obs_norm.normalize(disc_obs)
+        norm_disc_obs = torch.nan_to_num(norm_disc_obs)
         norm_disc_obs.requires_grad_(True)
 
         disc_agent_logit = self._model.eval_disc(norm_disc_obs)
